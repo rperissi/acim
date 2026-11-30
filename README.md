@@ -14,7 +14,7 @@ a2cogs.com. The card cannot tell them apart, and the contract test in
 
 ```
 +--------------------------------------------------------------------------------------------------+
-| ] CoGS IMAGE MANAGER  text edition v0.4                                     Tue Nov 10  16:46:59 |
+| ] CoGS IMAGE MANAGER  text edition v0.5                                     Tue Nov 10  16:46:59 |
 +- DISKS .po .hdv .2mg   AUDIO .mp3 .m4a .wav .aif .flac .ogg .pcm   PICTURES .jpg .png .gif .shr -+
 | Image Source URL: http://192.168.4.42:8271/  <- use for image source                             |
 | Library: /Users/rob/Apple II Disks                                                               |
@@ -73,7 +73,7 @@ G4 or G5 report is welcome.
 ## Screen
 
 Full-screen text UI when the terminal has one, ASCII box drawing, green
-on black if the terminal does colour.
+on black if the terminal does color.
 
 - Header: the Image Source URL to type on the card, the library path,
   counts, sharing state (with the Bonjour name), writable or read-only,
@@ -156,6 +156,13 @@ this computer, then C or T.
   dropped without a `could not fetch` line, and the last line says how
   many are not fetched yet. `S` fetches the rest. A try that is waiting
   on a host ends when its 30 s are up, so Stop can take that long.
+- Lists for a ][+ and an unenhanced //e (0.5, with CoGS firmware 1.51).
+  The catalog marks 8-bit titles that need a //e (`need` 3) or an
+  enhanced //e (`need` 4). A card in a ][, a ][+ or an unenhanced //e
+  sends `m=<machine>` with its list requests, and the copy leaves out
+  what that machine cannot run, as a2cogs does. The hub carries the
+  matching counts (`n2`, `total2`, `n3`, `total3`). A copy has the marks
+  after its next sync.
 - A `.po`, `.hdv` or `.2mg` you put in the copy's `disks` folder is
   listed as **Added (Local)** (`+`), served and writable, and left alone
   by sync, reset and remove.

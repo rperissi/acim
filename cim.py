@@ -57,7 +57,7 @@ try:
 except ImportError:
     curses = None
 
-VERSION = "0.4"
+VERSION = "0.5"
 DEFAULT_PORT = 8271
 BLOCK = 512
 PER_PAGE = 16            # disks: what Image Manager serves; the card holds 18
@@ -1245,6 +1245,9 @@ class LocalTitle(object):
         self.cat = d.get(u"cat") or u""
         self.host = d.get(u"host") or u""
         self.gsalso = d.get(u"gsalso") is True
+        n = d.get(u"need")
+        # 3 = needs a //e, 4 = an enhanced //e, 0 = nothing (fw 1.51)
+        self.need = int(n) if isinstance(n, int) and not isinstance(n, bool) else 0
         f = d.get(u"featured")
         if f is True:
             self.featured = 0          # rank: hand-picked order, lowest first
@@ -1655,7 +1658,7 @@ class LocalCatalog(object):
             return u"newer"
         return im.state == u"yours" and u"yours" or u""
 
-    def filter(self, q=u"", cat=u"", host=u""):
+    def filter(self, q=u"", cat=u"", host=u"", mach=0):
         q = q.strip().lower()
         cat = cat.strip().upper()[:1]
         out = []
@@ -1671,6 +1674,9 @@ class LocalCatalog(object):
                 continue
             if host == u"gs" and not t.gs_only() and not t.gsalso:
                 continue
+            # fw 1.51: a title that needs more machine than the card is in
+            if mach and t.need and mach < t.need:
+                continue
             out.append(t)
         if cat == u"F":
             out.sort(key=lambda t: t.featured)
@@ -1681,8 +1687,15 @@ class LocalCatalog(object):
         total = len(rows)
         total8 = len([t for t in rows if not t.gs_only()])
         totalgs = len([t for t in rows if t.gs_only() or t.gsalso])
+        # fw 1.51: what a ][ or ][+ can run (n2, total2) and what an
+        # unenhanced //e can run (n3, total3). Ahead of "cats" and ahead of
+        # "n8", where the card reads them; older firmware skips them.
+        two = lambda t: not t.gs_only() and t.need == 0
+        three = lambda t: not t.gs_only() and t.need <= 3
         s = [u'{\n  "hub": "CoGS Catalog Local R/W",\n  "total": %d,\n  "total8": %d,\n'
-             u'  "totalgs": %d,\n  "cats": [\n' % (total, total8, totalgs)]
+             u'  "totalgs": %d,\n  "total2": %d,\n  "total3": %d,\n  "cats": [\n' % (
+                 total, total8, totalgs, len([t for t in rows if two(t)]),
+                 len([t for t in rows if three(t)]))]
         cats = []
         for k, name in LOCAL_CATS:
             if k == u"F":
@@ -1691,8 +1704,9 @@ class LocalCatalog(object):
                 hit = [t for t in rows if t.cat == k]
             if not hit:
                 continue
-            cats.append(u'    { "k": "%s", "name": %s, "n": %d, "n8": %d }' % (
-                k, json_str(name), len(hit), len([t for t in hit if not t.gs_only()])))
+            cats.append(u'    { "k": "%s", "name": %s, "n": %d, "n2": %d, "n3": %d, "n8": %d }' % (
+                k, json_str(name), len(hit), len([t for t in hit if two(t)]),
+                len([t for t in hit if three(t)]), len([t for t in hit if not t.gs_only()])))
         s.append(u",\n".join(cats))
         s.append(u"\n  ]\n}\n")
         return u"".join(s)
@@ -1735,8 +1749,8 @@ class LocalCatalog(object):
             head += u', "next": "cogs-volumes-%d.json"' % (page + 1)
         return self.body(sl, head, base, writable, True)
 
-    def search_json(self, q, page, base, writable, cat=u"", host=u""):
-        rows = self.filter(q, cat, host)
+    def search_json(self, q, page, base, writable, cat=u"", host=u"", mach=0):
+        rows = self.filter(q, cat, host, mach)
         pages, sl = paged(rows, min(page, max(1, (len(rows) + LOCAL_PER_PAGE - 1) // LOCAL_PER_PAGE)),
                           LOCAL_PER_PAGE)
         return self.body(sl, u'"pages": %d, "count": %d' % (pages, len(rows)), base, writable, False)
@@ -3051,10 +3065,15 @@ class Handler(BaseHTTPRequestHandler):
             qs = q.get(u"q", u"")
             cat = q.get(u"cat") or u""
             host = q.get(u"host") or u""
-            lib.log(u'local search "%s"%s%s p%d' % (
-                qs, cat and (u" cat %s" % cat) or u"", host and (u" host %s" % host) or u"", p))
+            # m=<the card's COGS_MACH_*> (fw 1.51): 1 ][, 2 ][+, 3 //e,
+            # 4 enhanced //e, 5 //c, 6 IIgs. Anything else filters nothing.
+            m = q.get(u"m") or u""
+            mach = int(m) if m in (u"1", u"2", u"3", u"4", u"5", u"6") else 0
+            lib.log(u'local search "%s"%s%s%s p%d' % (
+                qs, cat and (u" cat %s" % cat) or u"", host and (u" host %s" % host) or u"",
+                mach and (u" m %d" % mach) or u"", p))
             return self.reply(200, "application/json",
-                              loc.search_json(qs, p, base, lib.writable, cat, host))
+                              loc.search_json(qs, p, base, lib.writable, cat, host, mach))
         if rest.startswith(u"/disks/"):
             fname = rest[len(u"/disks/"):]
             p = loc.find_file(fname)

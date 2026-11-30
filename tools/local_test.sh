@@ -80,10 +80,10 @@ def add(name, file, blocks, seed, **kw):
 add("Alpha Game", "Alpha Game.2mg", 280, 3, cat="G", host="gs", featured=2,
     cover="https://a2cogs.com/pictures/Alpha.shr")
 if stage != 3:
-    add("Beta Eduware", "Beta.po", 280, 5 if stage == 1 else 55, cat="E", host="any")
+    add("Beta Eduware", "Beta.po", 280, 5 if stage == 1 else 55, cat="E", host="any", need=4)
 add("Collection", "Big Collection.hdv", 1600, 7, cat="G", host="any", gsalso=True, featured=1)
 add("Game One", "Big Collection.hdv", 1600, 7, cat="G", host="any", _noimg=True, **{"in": "Collection"})
-add("Game Two", "Big Collection.hdv", 1600, 7, cat="G", host="any", _noimg=True, **{"in": "Collection"})
+add("Game Two", "Big Collection.hdv", 1600, 7, cat="G", host="any", need=3, _noimg=True, **{"in": "Collection"})
 if stage != 3:
     add("System Disk", "System.2mg", 1600, 9 if stage == 1 else 99, cat="S", host="gs", boot=True)
 img("Two D2.po", 280, 11)
@@ -181,6 +181,14 @@ assert c == {"F": (2, 1), "G": (4, 3), "E": (1, 1), "S": (1, 0), "D": (1, 0)}, c
 assert [x["k"] for x in j["cats"]] == ["F", "G", "E", "S", "D"]
 ' && ok "hub totals and category counts (a2cogs rules)" || bad "hub: $H"
 echo "$H" | tr -d '\n' | grep -q '"k".*"name".*"n".*"n8"' && ok "hub field order k, name, n, n8" || bad "hub order"
+# fw 1.51: Game Two needs a //e (need 3), Beta Eduware an enhanced //e (need 4)
+echo "$H" | jq_py '
+assert (j["total2"], j["total3"]) == (2, 3), (j["total2"], j["total3"])
+c = dict((x["k"], (x["n2"], x["n3"], x["n8"])) for x in j["cats"])
+assert c == {"F": (1, 1, 1), "G": (2, 3, 3), "E": (0, 0, 1), "S": (0, 0, 0), "D": (0, 0, 0)}, c
+' && ok "hub counts for a ][+ and a plain //e" || bad "hub need counts: $H"
+echo "$H" | tr -d '\n' | grep -q '"totalgs".*"total2".*"total3".*"cats".*"n":.*"n2".*"n3".*"n8"' \
+    && ok "hub field order: total2, total3 ahead of cats; n2, n3 ahead of n8" || bad "hub need order"
 
 P=$(curl -s "$L/cogs-volumes.json")
 echo "$P" | jq_py '
@@ -211,6 +219,15 @@ curl -s "$L/search?q=game&p=1" | jq_py 'assert j["count"] == 3 and "bytes" not i
     && ok "q= matches names (search rows carry blocks, no bytes)" || bad "q="
 curl -s "$L/search?q=game&p=1&cat=G&host=8" | jq_py 'assert j["count"] == 2' && ok "q, cat and host combine" || bad "combine"
 curl -s "$L/search?q=zzz&p=1" | grep -q '"count": 0' && ok "no-hit search is an empty list" || bad "no-hit"
+curl -s "$L/search?q=&p=1&host=8&m=2" | jq_py 'assert sorted(e["name"] for e in j["volumes"]) == ["Collection", "Game One"], j' \
+    && ok "m=2: a ][+ gets no title that needs a //e" || bad "m=2"
+curl -s "$L/search?q=&p=1&host=8&m=3" | jq_py 'assert sorted(e["name"] for e in j["volumes"]) == ["Collection", "Game One", "Game Two"], j' \
+    && ok "m=3: a plain //e gets no title that needs an enhanced //e" || bad "m=3"
+for m in 4 5 6 0 7 x; do
+    curl -s "$L/search?q=&p=1&host=8&m=$m" | jq_py 'assert j["count"] == 4' && ok "m=$m filters nothing" || bad "m=$m"
+done
+curl -s "$L/search?q=game&p=1&cat=G&host=8&m=2" | jq_py 'assert j["count"] == 1' && ok "q, cat, host and m combine" || bad "combine with m"
+curl -s "$L/search?q=&p=1&host=8&m=2" | grep -q '"need"' && bad "search rows carry need" || ok "search rows are the same fields as before"
 
 # --- image GET ---
 curl -s -o "$DIR/r.bin" -H "Range: bytes=1024-1535" "$L/disks/Alpha%20Game.2mg"
