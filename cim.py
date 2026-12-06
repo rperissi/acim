@@ -33,7 +33,6 @@ import hashlib
 import threading
 import subprocess
 import optparse
-from turtle import left, title
 
 try:
     from BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
@@ -60,16 +59,16 @@ except ImportError:
 
 VERSION = "0.1"
 DEFAULT_PORT = 8271
-BLOCK = 512
+BLOCK = 512              # block size for disk images
 PER_PAGE = 16            # disks: what Image Manager serves; the card holds 18
 AUDIO_PER_PAGE = 17      # audio and pictures
 HUB_MAX = 12             # one hub screen on the card
 HUB_LABEL_MAX = 30       # 40 columns minus badges and count
 FILES_SUB = u"files"
 FILES_MAX_NAME = 64
-FILES_MAX_BYTES = 4 * 1024 * 1024
+FILES_MAX_BYTES = 4 * 1024 * 1024 # 4194304 bytes, the max
 AUDIO_RATE = 21973       # Tool225 / DOC true rate
-SHR_BYTES = 32712
+SHR_BYTES = 32712        # There are exactly 32712 bytes in an SHR
 CFG_NAME = u".cim-text.cfg"
 
 DISK_EXT = (u"po", u"hdv", u"2mg")
@@ -105,6 +104,7 @@ def tos(b, errors="replace"):
 
 
 def byte_at(data, i):
+    """Return the byte at index i as an int, or 0 if out of range."""
     x = data[i]
     if isinstance(x, int):
         return x
@@ -234,7 +234,7 @@ def which(name, extra=()):
     return None
 
 
-# ------------------------------------------------------------- disk image
+# disk image
 
 def clean_name(file_name):
     """'Total.Replay.v6.0.1.hdv' -> 'Total Replay v6.0.1' (Image Manager's rule)."""
@@ -647,6 +647,7 @@ STATIONS_EMPTY = u'{ "pages": 1, "total": 0, "catalog": "stations", "tracks": []
 # ------------------------------------------------------------ converters
 
 def cache_root():
+    """Return a folder for cached .pcm and .shr files, creating it if needed."""
     home = fs_text(os.path.expanduser("~"))
     if sys.platform == "darwin":
         return os.path.join(home, u"Library", u"Caches", u"CoGSImageManager")
@@ -701,12 +702,15 @@ class Converters(object):
         self.failed = set()
 
     def audio_ok(self):
+        """Return True if this machine can convert audio to PCM for the card."""
         return bool(self.ffmpeg or self.afconvert)
 
     def picture_ok(self):
+        """Return True if this machine can convert pictures to SHR for the card."""
         return bool(self.python3 and self.img2shr)
 
     def audio_how(self):
+        """Return a string describing how audio is converted, or 'none' if not."""
         if self.ffmpeg:
             return u"ffmpeg"
         if self.afconvert:
@@ -714,17 +718,22 @@ class Converters(object):
         return u"none (install ffmpeg; .pcm files still share)"
 
     def picture_how(self):
+        """Return a string describing how pictures are converted, or 'none' if not."""
         if self.picture_ok():
             return u"img2shr.py"
         return u"none (.shr files still share)"
 
     def pcm_path(self, src):
+        """Return the path to the cached .pcm file for src, creating the cache folder if needed."""
         return os.path.join(cache_root(), u"pcm", cache_key(src) + u".pcm")
 
     def shr_path(self, src):
+        """Return the path to the cached .shr file for src, creating the cache folder if needed."""
         return os.path.join(cache_root(), u"shr-text", cache_key(src) + u".shr")
 
     def transcode_audio(self, src):
+        """Convert src to a PCM file for the card, returning True on success. The
+        cached .pcm file is reused if it already exists."""
         out = self.pcm_path(src)
         if os.path.exists(out):
             return True
@@ -761,6 +770,8 @@ class Converters(object):
         return False
 
     def convert_picture(self, src):
+        """Convert src to an SHR file for the card, returning True on success. The
+        cached .shr file is reused if it already exists."""
         out = self.shr_path(src)
         if os.path.exists(out):
             return True
@@ -817,6 +828,7 @@ def wav_data_to_file(wav, out):
 
 
 def sanitize_zero_bytes(path):
+    """The Ensoniq DOC treats a $00 sample as an oscillator halt, so $00 is forbidden. Changes $00 to $01 in the file at path. Does nothing if the file is not readable."""
     try:
         f = open(path, "rb")
         try:
@@ -838,6 +850,7 @@ def sanitize_zero_bytes(path):
 
 def prodos_alias(name, taken):
     """'Letter to Mom.odt' -> LETTERTOMOM.ODT (15 chars, 3-char extension)."""
+    # When's the last time you talked to your mom?
     stem, ext = os.path.splitext(name)
     ext = u"".join([c for c in ext[1:].upper() if c.isalnum() and ord(c) < 128])[:3]
     stem = u"".join([c for c in stem.upper() if (c.isalnum() or c == u".") and ord(c) < 128])
@@ -857,6 +870,7 @@ def prodos_alias(name, taken):
 
 
 class SharedFile(object):
+    """One file in the files/ folder, with its ProDOS alias and metadata."""
     def __init__(self, alias, name, path, nbytes, mtime):
         self.alias = alias
         self.name = name
@@ -866,10 +880,12 @@ class SharedFile(object):
 
 
 def files_dir(root):
+    """Return the absolute path of the files/ folder under root, creating it if needed."""
     return os.path.join(root, FILES_SUB)
 
 
 def files_list(root):
+    """Return a list of SharedFile objects for the files/ folder under root, sorted by alias."""
     d = files_dir(root)
     try:
         names = os.listdir(d)
@@ -894,6 +910,7 @@ def files_list(root):
 
 
 def files_find(root, name):
+    """Return a SharedFile object for the given name or alias in the files/ folder under root, or None if not found."""
     allf = files_list(root)
     for f in allf:
         if f.name == name:
@@ -906,6 +923,7 @@ def files_find(root, name):
 
 
 def files_safe_name(raw):
+    """Return a safe file name for the files/ folder, or None if not safe. Rejects empty, dotfiles, names with slashes or backslashes, and names longer than FILES_MAX_NAME. Rejects names with control characters or colons, which are not allowed in ProDOS aliases."""
     last = raw.replace(u"\\", u"/").split(u"/")
     last = [s for s in last if s]
     fn = (last and last[-1] or u"").strip()
@@ -918,10 +936,12 @@ def files_safe_name(raw):
 
 
 def files_listing_txt(root):
+    """Return a text listing of the files/ folder under root, one line per file: alias, name, bytes."""
     return u"".join([u"%s\t%s\t%d\n" % (f.alias, f.name, f.bytes) for f in files_list(root)])
 
 
 def files_listing_json(root, base, writable):
+    """Return a JSON listing of the files/ folder under root, with the given base URL and writable flag. The JSON object has two keys: 'writable' (true or false) and 'files' (an array of file objects). Each file object has 'name', 'a2' (ProDOS alias), 'bytes', 'mtime', and 'url' keys."""
     fl = files_list(root)
     s = [u'{\n  "writable": %s,\n  "files": [\n' % (writable and u"true" or u"false")]
     for i in range(len(fl)):
@@ -962,12 +982,12 @@ def files_put(root, raw_name, body, content_range):
         else:
             total = -1
     if total >= 0 and start + len(body) > total:
-        return 416, fn
+        return 416, fn # Range not satisfiable
     if total > FILES_MAX_BYTES or len(body) > FILES_MAX_BYTES:
-        return 413, fn
+        return 413, fn # Too big :(
     have_part = os.path.exists(part)
     if start > 0 and not have_part:
-        return 409, fn
+        return 409, fn # Conflict: piece but no .part
     try:
         if start == 0:
             f = open(part, "wb")
@@ -1025,17 +1045,19 @@ class Library(object):
         self.pending_pictures = []
         self.converting = None
         self.signature = None
-        self.bonjour = None
+        self.bonjour = None # "Crazy gibberish!" - Professor Farnsworth
         self.bonjour_state = u"off"
-        self.sharing = True       # B key: serve + announce (off = 503 to the card, no Bonjour)
+        self.sharing = True       # B key: serve + announce (off = 503 to the card, no Bonjour) (No Bonjour? Au revoir.)
         self.stop_flag = False
         self.load_cfg()
 
     # -- config (per library, a dotfile the walker skips)
     def cfg_path(self):
+        """Return the absolute path of the library's .cogs-image-manager.cfg file."""
         return os.path.join(self.root, CFG_NAME)
 
     def load_cfg(self):
+        """Load the library's .cogs-image-manager.cfg file, if it exists. Sets self.hub.cats and self.hub.explicit if the user has set categories, and self.hub.prefix_subfolder if the user has set that. Sets self.writable if the user has set that."""
         try:
             f = open(self.cfg_path(), "rb")
         except IOError:
@@ -1060,6 +1082,7 @@ class Library(object):
             f.close()
 
     def save_cfg(self):
+        """Write the library's .cogs-image-manager.cfg file, overwriting any existing one. Saves self.hub.cats, self.hub.prefix_subfolder, and self.writable."""
         lines = [u"# CoGS Image Manager (text) settings for this library\n"]
         if self.hub.explicit:
             for p, l in self.hub.cats:
@@ -1078,6 +1101,7 @@ class Library(object):
 
     # -- logging / status
     def log(self, line):
+        """Append a line to the log, keeping only the last 300 lines. If HEADLESS, also write it to stdout."""
         self.lock.acquire()
         try:
             self.log_lines.append(u"%s  %s" % (now_hms(), line))
@@ -1089,6 +1113,7 @@ class Library(object):
             write(self.log_lines[-1])
 
     def base_url_guess(self):
+        """Return a URL the card can use to reach this machine, or None if not known. The card must be on the same LAN as this machine."""
         return u"http://%s:%d/" % (lan_ip(), self.port)
 
     # -- scanning
@@ -1115,6 +1140,7 @@ class Library(object):
         return h.hexdigest()
 
     def rescan(self, reason=u"rescan"):
+        """Walk the library folder, updating self.disks, self.audio, self.pictures, self.folders, self.files, self.rejected, self.all_files, and self.signature. The caller must hold the lock."""
         files = walk_library(self.root)
         images = []
         rejected = 0
@@ -1197,6 +1223,7 @@ class Library(object):
             reason, len(images), len(audio_ready), len(pic_ready), len(self.files)))
 
     def set_writable(self, w):
+        """Set the library to writable or read-only, saving the setting to the .cogs-image-manager.cfg file. The caller must hold the lock."""
         self.lock.acquire()
         try:
             self.writable = w
@@ -1214,6 +1241,7 @@ class Library(object):
         return d, a, p
 
     def hub_json(self, kind):
+        """Return a JSON object with the number of disks, tracks, or pictures in the library, and the number in each category. The caller must hold the lock."""
         self.lock.acquire()
         try:
             if kind == u"audio":
@@ -1228,6 +1256,7 @@ class Library(object):
             self.lock.release()
 
     def cover_map(self, base):
+        """Return a dict mapping picture stems to URLs, for the card to fetch the cover art. The caller must hold the lock."""
         m = {}
         for p in self.pictures.tracks:
             # pct(), not encode_path(): the Mac app encodes the slash too
@@ -1280,6 +1309,7 @@ class Library(object):
 
     # -- bonjour
     def start_bonjour(self):
+        """Start a dns-sd/avahi process to announce the share on the LAN. The caller must hold the lock."""
         if self.bonjour or not self.advertise:
             return
         cmd = None
@@ -1305,6 +1335,7 @@ class Library(object):
             devnull.close()
 
     def stop_bonjour(self):
+        """Stop the dns-sd/avahi process that announces the share on the LAN. Au revoir, Bonjour."""
         if self.bonjour:
             try:
                 self.bonjour.terminate()
@@ -1347,6 +1378,7 @@ class Library(object):
 
     # -- sharing (B key): the card sees the share only while this is on
     def sharing_state(self):
+        """Return a string describing whether the share is on or off, and if on, whether Bonjour is announcing it or not. The caller must hold the lock."""
         if not self.sharing:
             return u"off"
         if self.bonjour:
