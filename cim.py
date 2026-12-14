@@ -57,7 +57,7 @@ try:
 except ImportError:
     curses = None
 
-VERSION = "0.5"
+VERSION = "0.6"
 DEFAULT_PORT = 8271
 BLOCK = 512
 PER_PAGE = 16            # disks: what Image Manager serves; the card holds 18
@@ -1016,6 +1016,559 @@ def files_put(root, raw_name, body, content_range):
             return 500, fn
         return (existing and 200 or 201), fn
     return (existing and 200 or 201), fn
+
+
+# ------------------------------------------------------- pictures disk
+#
+# "Make Pictures Disk" writes the converted pictures of one folder (and
+# the folders under it) to a ProDOS disk image at the top of the
+# library, as standard super hi-res screen files: type $C1, aux $0000,
+# 32,768 bytes. The image lists with the other disks, so it is mounted
+# from Your source on the card, and CiderPress opens it on this
+# computer. Nothing is written unless the owner asks for it, and it is
+# not kept in step with the folder afterward: a writable share lets the
+# Apple II change it.
+#
+# A converted picture in the cache is 32,712 bytes (pixels, 200 scan
+# line bytes, 16 palettes). The standard file has 56 zero bytes between
+# the scan line bytes and the palettes. A 32,768-byte .shr in the
+# library goes on as it is. Anything else is left out and counted.
+#
+# The Mac app has the same builder (ShareCore/PicturesDisk.swift) and
+# tools/pictures_disk_test.sh there checks that both write the same
+# bytes from the same folder. A change here is a change there.
+#
+# Layout: blocks 0-1 zero (not a startup disk), volume directory 2-5,
+# bitmap from 6, then each directory's own blocks, its pictures (one
+# index block and 64 data blocks each), its subdirectories. 800K when
+# everything fits, otherwise the size needed plus 5%, in 128K steps, up
+# to 32 MB. Past that the set is cut into more disks.
+
+PD_WIRE = 32712
+PD_FILE = 32768
+PD_PIXELS_SCB = 32200
+PD_FILE_BLOCKS = 65
+PD_FLOPPY = 1600
+PD_MAX = 65535
+PD_STEP = 256
+PD_BITMAP_MAX = 16
+PD_ROOT_ENTRIES = 51
+PD_NAME = u"Pictures"
+PD_ALL = u"All"
+PD_PART = u".cim-pictures-disk.part"
+
+
+def pd_bytes(ints):
+    if PY2:
+        return "".join([chr(x) for x in ints])
+    return bytes(ints)
+
+
+def pd_plain(text):
+    """Accents off: decomposed, combining marks dropped."""
+    try:
+        import unicodedata
+        text = unicodedata.normalize("NFD", text)
+        return u"".join([c for c in text if unicodedata.category(c) != "Mn"])
+    except Exception:
+        return text
+
+
+def pd_base(text, empty):
+    """'Sunset at the beach' -> SUNSET.AT.THE.B. Letters and digits are
+    kept, anything else between them is one period, an apostrophe is
+    dropped. A name has to start with a letter, so one that does not
+    gets a P in front."""
+    out = []
+    gap = False
+    for c in pd_plain(text):
+        o = ord(c)
+        if (48 <= o <= 57) or (65 <= o <= 90):
+            pass
+        elif 97 <= o <= 122:
+            c = _uchr(o - 32)
+        elif o in (0x27, 0x2019, 0x2018):
+            continue
+        else:
+            gap = True
+            continue
+        if gap and out:
+            out.append(u".")
+        gap = False
+        out.append(c)
+    s = u"".join(out) or empty
+    if not (65 <= ord(s[0]) <= 90):
+        s = u"P" + s
+    return s[:15].rstrip(u".")
+
+
+def pd_unique(base, taken):
+    """A second SUNSET is SUNSET2. A second IMG.0001 is IMG.0001.2, so
+    the number does not run into the name's own."""
+    name = base
+    n = 2
+    while name in taken:
+        tail = text_type(n)
+        stem = base[:15 - len(tail)]
+        if stem[-1:].isdigit():
+            stem = base[:14 - len(tail)].rstrip(u".") + u"."
+        name = stem + tail
+        n += 1
+    taken.add(name)
+    return name
+
+
+def pd_numbered(vol, n):
+    tail = u"." + text_type(n)
+    return vol[:15 - len(tail)].rstrip(u".") + tail
+
+
+class PdItem(object):
+    """One picture to put on a disk."""
+    def __init__(self, parts, file_name, path, mtime):
+        self.parts = parts            # folders below the chosen one
+        self.file_name = file_name    # the source's name, 'Sunset.jpg'
+        self.stem = os.path.splitext(file_name)[0]
+        self.path = path              # the 32,712 or 32,768 byte file
+        self.mtime = mtime            # the source's, seconds
+        self.name = u""
+        self.key = 0
+
+
+class PdDir(object):
+    def __init__(self, src):
+        self.src = src
+        self.name = u""
+        self.dirs = []
+        self.files = []
+        self.by_src = {}
+        self.key = 0
+        self.blocks = 0
+        self.parent_block = 0
+        self.parent_entry = 0
+
+    def child(self, src):
+        d = self.by_src.get(src)
+        if d is None:
+            d = PdDir(src)
+            self.by_src[src] = d
+            self.dirs.append(d)
+        return d
+
+
+def pd_sort_key(text, empty):
+    return (pd_base(text, empty), tob(nfc(text)))
+
+
+def pd_name_tree(d):
+    d.dirs.sort(key=lambda x: pd_sort_key(x.src, u"FOLDER"))
+    d.files.sort(key=lambda x: pd_sort_key(x.stem, u"PICTURE") + (tob(nfc(x.file_name)),))
+    taken = set()
+    for s in d.dirs:
+        s.name = pd_unique(pd_base(s.src, u"FOLDER"), taken)
+    for f in d.files:
+        f.name = pd_unique(pd_base(f.stem, u"PICTURE"), taken)
+    for s in d.dirs:
+        pd_name_tree(s)
+
+
+def pd_tree(items, vol):
+    """The directory tree for these pictures. The top of a ProDOS volume
+    holds 51 entries; with more, everything goes one level down in a
+    directory named like the volume."""
+    root = PdDir(u"")
+    for it in items:
+        d = root
+        for p in it.parts:
+            d = d.child(p)
+        d.files.append(it)
+    pd_name_tree(root)
+    if len(root.dirs) + len(root.files) > PD_ROOT_ENTRIES:
+        inner = root
+        inner.name = vol
+        root = PdDir(u"")
+        root.dirs.append(inner)
+    return root
+
+
+def pd_walk(d, out):
+    """Pictures in the order they go on the disk."""
+    out.extend(d.files)
+    for s in d.dirs:
+        pd_walk(s, out)
+    return out
+
+
+def pd_dir_blocks(n):
+    """Blocks for a subdirectory of n entries: 12 beside the header, 13 a
+    block after that."""
+    if n <= 12:
+        return 1
+    return 1 + (n - 12 + 12) // 13
+
+
+def pd_assign(d, nxt, top):
+    if top:
+        d.key = 2
+        d.blocks = 4
+    else:
+        d.key = nxt
+        d.blocks = pd_dir_blocks(len(d.dirs) + len(d.files))
+        nxt += d.blocks
+    for f in d.files:
+        f.key = nxt
+        nxt += PD_FILE_BLOCKS
+    for s in d.dirs:
+        nxt = pd_assign(s, nxt, False)
+    return nxt
+
+
+def pd_size(extra):
+    """(total blocks, bitmap blocks) for a volume with this many blocks
+    after the volume directory and the bitmap. None when it cannot fit."""
+    if 6 + 1 + extra <= PD_FLOPPY:
+        return PD_FLOPPY, 1
+    if 6 + PD_BITMAP_MAX + extra > PD_MAX:
+        return None
+    total = ((6 + PD_BITMAP_MAX + extra) * 105 + 99) // 100
+    total = ((total + PD_STEP - 1) // PD_STEP) * PD_STEP
+    if total > PD_MAX:
+        total = PD_MAX
+    return total, (total + 4095) // 4096
+
+
+def pd_split(items, vol):
+    """Cut the pictures into disks. Each disk is as many as fit, in the
+    order they go on."""
+    ordered = pd_walk(pd_tree(items, vol), [])
+    sets = []
+    while ordered:
+        if pd_size(pd_assign(pd_tree(ordered, vol), 0, True)) is not None:
+            sets.append(ordered)
+            break
+        lo = 1
+        hi = len(ordered) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if pd_size(pd_assign(pd_tree(ordered[:mid], vol), 0, True)) is not None:
+                lo = mid
+            else:
+                hi = mid - 1
+        sets.append(ordered[:lo])
+        ordered = ordered[lo:]
+    return sets
+
+
+def pd_stamp(secs):
+    """ProDOS date and time words, local time."""
+    lt = time.localtime(secs)
+    date = ((lt.tm_year % 100) << 9) | (lt.tm_mon << 5) | lt.tm_mday
+    return date, (lt.tm_hour << 8) | lt.tm_min
+
+
+def pd_put16(buf, at, v):
+    buf[at] = v & 255
+    buf[at + 1] = (v >> 8) & 255
+
+
+def pd_entry(storage, name, ftype, key, blocks, eof, aux, stamp, header):
+    e = [0] * 39
+    e[0] = (storage << 4) | len(name)
+    for i in range(len(name)):
+        e[1 + i] = ord(name[i])
+    e[16] = ftype
+    pd_put16(e, 17, key)
+    pd_put16(e, 19, blocks)
+    e[21] = eof & 255
+    e[22] = (eof >> 8) & 255
+    e[23] = (eof >> 16) & 255
+    pd_put16(e, 24, stamp[0])
+    pd_put16(e, 26, stamp[1])
+    e[30] = 0xC3
+    pd_put16(e, 31, aux)
+    pd_put16(e, 33, stamp[0])
+    pd_put16(e, 35, stamp[1])
+    pd_put16(e, 37, header)
+    return e
+
+
+def pd_dir_image(d, top, vol, total, now):
+    """A directory's blocks as lists of 512 ints. Sets where each
+    subdirectory's entry is, for its own header."""
+    n = len(d.dirs) + len(d.files)
+    h = [0] * 39
+    name = top and vol or d.name
+    h[0] = ((top and 0xF or 0xE) << 4) | len(name)
+    for i in range(len(name)):
+        h[1 + i] = ord(name[i])
+    if not top:
+        h[16] = 0x76
+    pd_put16(h, 24, now[0])
+    pd_put16(h, 26, now[1])
+    h[30] = 0xC3
+    h[31] = 39
+    h[32] = 13
+    pd_put16(h, 33, n)
+    if top:
+        pd_put16(h, 35, 6)
+        pd_put16(h, 37, total)
+    else:
+        pd_put16(h, 35, d.parent_block)
+        h[37] = d.parent_entry
+        h[38] = 39
+    blocks = []
+    for b in range(d.blocks):
+        blk = [0] * BLOCK
+        if b > 0:
+            pd_put16(blk, 0, d.key + b - 1)
+        if b < d.blocks - 1:
+            pd_put16(blk, 2, d.key + b + 1)
+        blocks.append(blk)
+    blocks[0][4:43] = h
+    i = 0
+    for x in d.dirs + d.files:
+        if i < 12:
+            b = 0
+            slot = i + 1
+        else:
+            b = 1 + (i - 12) // 13
+            slot = (i - 12) % 13
+        if isinstance(x, PdDir):
+            x.parent_block = d.key + b
+            x.parent_entry = slot + 1
+            e = pd_entry(0xD, x.name, 0x0F, x.key, x.blocks, x.blocks * BLOCK, 0, now, d.key)
+        else:
+            e = pd_entry(2, x.name, 0xC1, x.key, PD_FILE_BLOCKS, PD_FILE, 0,
+                         pd_stamp(x.mtime), d.key)
+        at = 4 + slot * 39
+        blocks[b][at:at + 39] = e
+        i += 1
+    return blocks
+
+
+def pd_picture(path):
+    """The 32,768 bytes that go on the disk for this picture."""
+    f = open(path, "rb")
+    try:
+        data = f.read(PD_FILE + 1)
+    finally:
+        f.close()
+    if len(data) == PD_FILE:
+        return data
+    if len(data) == PD_WIRE:
+        return data[:PD_PIXELS_SCB] + pd_bytes([0] * (PD_FILE - PD_WIRE)) + data[PD_PIXELS_SCB:]
+    raise IOError("a picture changed while the disk was being written")
+
+
+def pd_emit(out, d, top, vol, total, now, at):
+    """Write d's blocks, its pictures and what is under it. `at` is the
+    block the next write is; every key is checked against it."""
+    if not top:
+        if at != d.key:
+            raise ValueError("pictures disk: directory at %d, planned %d" % (at, d.key))
+        for blk in pd_dir_image(d, False, vol, total, now):
+            out.write(pd_bytes(blk))
+        at += d.blocks
+    for f in d.files:
+        if at != f.key:
+            raise ValueError("pictures disk: file at %d, planned %d" % (at, f.key))
+        idx = [0] * BLOCK
+        for i in range(PD_FILE_BLOCKS - 1):
+            idx[i] = (f.key + 1 + i) & 255
+            idx[256 + i] = (f.key + 1 + i) >> 8
+        out.write(pd_bytes(idx))
+        out.write(pd_picture(f.path))
+        at += PD_FILE_BLOCKS
+    for s in d.dirs:
+        at = pd_emit(out, s, False, vol, total, now, at)
+    return at
+
+
+def pd_write(out, items, vol, now_secs):
+    """One volume to the open file `out`. Returns its size in blocks."""
+    root = pd_tree(items, vol)
+    size = pd_size(pd_assign(root, 0, True))
+    if size is None:
+        raise ValueError("pictures disk: too many pictures for one volume")
+    total, bitmap = size
+    used = pd_assign(root, 6 + bitmap, True)
+    now = pd_stamp(now_secs)
+    zero = pd_bytes([0] * BLOCK)
+    out.write(zero + zero)
+    for blk in pd_dir_image(root, True, vol, total, now):
+        out.write(pd_bytes(blk))
+    bits = [0] * (bitmap * BLOCK)             # a 1 is a free block
+    for b in range(used, total):
+        bits[b >> 3] |= 0x80 >> (b & 7)
+    out.write(pd_bytes(bits))
+    at = pd_emit(out, root, True, vol, total, now, 6 + bitmap)
+    if at != used:
+        raise ValueError("pictures disk: wrote %d blocks, planned %d" % (at, used))
+    for b in range(used, total):
+        out.write(zero)
+    return total
+
+
+def pd_folders(picture_folders):
+    """Every folder that has a converted picture in it or below it."""
+    out = set()
+    for f in picture_folders:
+        parts = [p for p in f.split(u"/") if p]
+        for i in range(1, len(parts) + 1):
+            out.add(u"/".join(parts[:i]))
+    return out
+
+
+def pd_title(folder, folders):
+    """The words that name this folder's disk: its own name, with as many
+    of the folders above it as it takes to tell it from another folder
+    of pictures with the same name. 'Box Art', or 'Games Box Art' when
+    Pictures/Box Art is there too. '' for the whole library."""
+    parts = [p for p in folder.split(u"/") if p]
+    if not parts:
+        return u""
+    me = [nfc(p).lower() for p in parts]
+    others = []
+    for f in folders:
+        o = [nfc(p).lower() for p in f.split(u"/") if p]
+        if o and o != me:
+            others.append(o)
+    k = 1
+    while k < len(parts):
+        clash = False
+        for o in others:
+            if len(o) >= k and o[-k:] == me[-k:]:
+                clash = True
+                break
+        if not clash:
+            break
+        k += 1
+    return u" ".join(parts[-k:])
+
+
+def pd_label(title):
+    """The image's name in the library, no extension. What tells it from
+    the next one comes first, because the card's list shows about 22
+    characters: 'Vacation Pictures' for the folder Vacation, 'Pictures'
+    for a folder of that name, 'All Pictures' for the whole library."""
+    if not title:
+        return u"%s %s" % (PD_ALL, PD_NAME)
+    low = title.lower()
+    if low == PD_NAME.lower() or low.endswith(u" " + PD_NAME.lower()):
+        return title
+    return u"%s %s" % (title, PD_NAME)
+
+
+def pd_volume(title):
+    return pd_base(title or PD_NAME, u"PICTURES")
+
+
+def pd_existing(root, label):
+    """Images in the library's top folder that an earlier Make Pictures
+    Disk wrote under this name: 'label.po' and 'label Disk N.po'."""
+    out = []
+    one = (label + u".po").lower()
+    lead = (label + u" disk ").lower()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for fn in sorted(names):
+        low = fn.lower()
+        if low == one:
+            out.append(fn)
+        elif low.startswith(lead) and low.endswith(u".po") and low[len(lead):-3].isdigit():
+            out.append(fn)
+    return out
+
+
+def pd_next_number(root, label):
+    """The number a kept-both copy gets: 'label 2', then 3."""
+    n = 2
+    while pd_existing(root, u"%s %d" % (label, n)):
+        n += 1
+    return n
+
+
+def pd_next_label(root, label):
+    return u"%s %d" % (label, pd_next_number(root, label))
+
+
+class PdPlan(object):
+    """What Make Pictures Disk would do for one folder."""
+    def __init__(self, folder, label, volume, items, converting, other, existing):
+        self.folder = folder
+        self.label = label
+        self.volume = volume
+        self.items = items
+        self.converting = converting  # sources with no converted picture yet
+        self.other = other            # .shr files that are not one unpacked screen
+        self.existing = existing      # image names already there under this label
+
+    def where(self):
+        return self.folder or u"the whole library"
+
+    def left_out(self):
+        """'2 still converting and 1 that is not a 320 x 200 screen', or ''."""
+        parts = []
+        if self.converting:
+            parts.append(u"%d still converting" % self.converting)
+        if self.other:
+            parts.append(u"%d that %s not a plain 320 x 200 screen file" % (
+                self.other, self.other == 1 and u"is" or u"are"))
+        return u" and ".join(parts)
+
+
+def pd_make(root, plan, replace, now_secs=None):
+    """Write the disk or disks for a plan into the library's top folder.
+    Returns [(file name, pictures, bytes)]. With replace the images in
+    plan.existing are removed first; without it and with some there, the
+    new ones get the next free number."""
+    if now_secs is None:                       # tools/pictures_disk_test.sh fixes it
+        now_secs = int(_env_seconds("CIM_PICTURES_DISK_NOW", time.time()))
+    label = plan.label
+    volume = plan.volume
+    if plan.existing and not replace:
+        # the copy's volume carries the number too, so both can be
+        # online on the Apple II at once: PICTURES and PICTURES.2
+        num = pd_next_number(root, label)
+        label = u"%s %d" % (label, num)
+        volume = pd_numbered(volume, num)
+    sets = pd_split(plan.items, volume)
+    part = os.path.join(root, PD_PART)
+    done = []
+    staged = []
+    try:
+        n = 0
+        for items in sets:
+            n += 1
+            many = len(sets) > 1
+            fn = many and (u"%s Disk %d.po" % (label, n)) or (label + u".po")
+            vol = many and pd_numbered(volume, n) or volume
+            tmp = part + text_type(n)
+            staged.append((tmp, fn))
+            out = open(tmp, "wb")
+            try:
+                total = pd_write(out, items, vol, now_secs)
+            finally:
+                out.close()
+            done.append((fn, len(items), total * BLOCK))
+        if replace:
+            for fn in plan.existing:
+                try:
+                    os.remove(os.path.join(root, fn))
+                except OSError:
+                    pass
+        for tmp, fn in staged:
+            rename_over(tmp, os.path.join(root, fn))
+    except Exception:
+        for tmp, fn in staged:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+    return done
 
 
 # ------------------------------------------------- CoGS Catalog Local R/W
@@ -2644,6 +3197,64 @@ class Library(object):
         self.log(u"%s: %d disk image(s), %d track(s), %d picture(s), %d file(s)" % (
             reason, len(images), len(audio_ready), len(pic_ready), len(self.files)))
 
+    # -- pictures disk
+    def pictures_disk_plan(self, folder):
+        """What Make Pictures Disk would write for this folder ('' is the
+        whole library). Nothing is written."""
+        folder = folder.strip(u"/")
+        self.lock.acquire()
+        try:
+            tracks = list(self.pictures.tracks)
+            pending = list(self.pending_pictures)
+        finally:
+            self.lock.release()
+        items = []
+        other = 0
+        for t in tracks:
+            if folder and not hub_under(t.folder, folder):
+                continue
+            if file_size(t.blob) not in (PD_WIRE, PD_FILE):
+                other += 1
+                continue
+            rest = t.folder[len(folder):].strip(u"/")
+            try:
+                mtime = int(os.path.getmtime(t.source))
+            except OSError:
+                mtime = int(time.time())
+            items.append(PdItem(rest and rest.split(u"/") or [],
+                                os.path.basename(t.source), t.blob, mtime))
+        converting = 0
+        for src in pending:
+            rel = os.path.dirname(src)[len(self.root):].replace(os.sep, u"/").strip(u"/")
+            if not folder or hub_under(rel, folder):
+                converting += 1
+        title = pd_title(folder, pd_folders([t.folder for t in tracks]))
+        label = pd_label(title)
+        return PdPlan(folder, label, pd_volume(title), items, converting, other,
+                      pd_existing(self.root, label))
+
+    def pictures_disk_make(self, plan, replace):
+        """Write it, rescan, and return the lines to show."""
+        if not plan.items:
+            left = plan.left_out()
+            return [u"no converted pictures in %s%s" % (plan.where(), left and (u" (%s)" % left) or u"")]
+        try:
+            done = pd_make(self.root, plan, replace)
+        except (IOError, OSError, ValueError):
+            e = sys.exc_info()[1]
+            line = u"pictures disk not written: %s" % tos(str(e))
+            self.log(line)
+            return [line]
+        lines = []
+        for fn, n, nbytes in done:
+            lines.append(u"wrote %s: %d picture%s, %s" % (fn, n, n != 1 and u"s" or u"", fmt_mb(nbytes)))
+        if plan.left_out():
+            lines.append(u"left out: %s" % plan.left_out())
+        for line in lines:
+            self.log(line)
+        self.rescan(u"pictures disk")
+        return lines
+
     def set_writable(self, w):
         self.lock.acquire()
         try:
@@ -3343,6 +3954,7 @@ HELP_LINES = [
     u"  W              writable / read-only (the card's lock icon)",
     u"  B              start / stop sharing (Bonjour announce + answering the card)",
     u"  R              rescan the library now",
+    u"  E              make a pictures disk from this folder's converted pictures",
     u"  M              CoGS Catalog Local R/W: download the a2cogs disk catalog",
     u"                 (about 2 GB); once it is here, jump to its section",
     u"  S              sync it: new and changed titles. Yours (Local) are left alone.",
@@ -3390,7 +4002,8 @@ class Tui(object):
         self.mode = u"main"
         self.color = False
         self.local_sort = u"name"     # O: name / status (newer, yours, the rest)
-        self.confirm = None           # (question, fn, detail) while a Y/N is up
+        self.confirm = None           # (question, fn, detail, alt) while a Y/N is up;
+                                      # alt is (key, label, fn) for a third answer
         self.n_items = 0
         self._lrows = None
         self._lents = None
@@ -3828,7 +4441,9 @@ class Tui(object):
         self.box_sides(body_bot + 1 + len(lines), h - 2)
         self.hline(h - 2)
         if self.confirm:
-            self.put(h - 1, 1, u" %s  Y / N " % self.confirm[0], self.attr(3, True), w - 2)
+            alt = self.confirm[3]
+            keys = alt and (u"Y / %s / N" % alt[1]) or u"Y / N"
+            self.put(h - 1, 1, u" %s  %s " % (self.confirm[0], keys), self.attr(3, True), w - 2)
             return
         # the bar must always end with Quit: pick the longest wording that
         # fits (the full one is 105 columns, an 80-column tty gets the last)
@@ -3875,8 +4490,32 @@ class Tui(object):
         self.put(h - 1, 1, u" any key to return ", self.attr(2))
 
     # -- CoGS Catalog Local R/W keys
-    def ask(self, text, fn, detail=None):
-        self.confirm = (text, fn, detail)
+    def ask(self, text, fn, detail=None, alt=None):
+        self.confirm = (text, fn, detail, alt)
+
+    def key_pictures_disk(self, folder):
+        """E: the pictures in this folder and below, as files on a ProDOS
+        disk image at the top of the library."""
+        lib = self.lib
+        plan = lib.pictures_disk_plan(folder)
+        if not plan.items:
+            lib.pictures_disk_make(plan, False)       # logs why not
+            return
+        n = len(plan.items)
+        what = u"%d picture%s from %s" % (n, n != 1 and u"s" or u"", plan.where())
+        left = plan.left_out()
+        detail = u"The disk goes at the top of the library and lists with your other disk images." \
+            + (left and (u" Left out: %s." % left) or u"")
+
+        def make(replace):
+            daemon_thread(lib.pictures_disk_make, (plan, replace)).start()
+
+        if plan.existing:
+            self.ask(u"%s is here. Replace it?" % plan.existing[0],
+                     lambda: make(True), detail + u" K keeps it and writes %s.po." % pd_next_label(lib.root, plan.label),
+                     (u"k", u"K keep both", lambda: make(False)))
+        else:
+            self.ask(u"Make a pictures disk, %s?" % what, lambda: make(False), detail)
 
     def key_mirror(self):
         loc = self.lib.local
@@ -3971,10 +4610,12 @@ class Tui(object):
                 self.mode = u"main"
                 continue
             if self.confirm:
-                text, fn = self.confirm[0], self.confirm[1]
+                text, fn, alt = self.confirm[0], self.confirm[1], self.confirm[3]
                 self.confirm = None
                 if ch in (ord("y"), ord("Y")):
                     fn()
+                elif alt and ch in (ord(alt[0]), ord(alt[0].upper())):
+                    alt[2]()
                 continue
             if ch in (ord("q"), ord("Q")):
                 return
@@ -4006,6 +4647,9 @@ class Tui(object):
                     lib.save_cfg()
                     lib.log(u"category %s: %s" % (
                         lib.hub.contains(cur[1]) and u"on" or u"off", cur[1]))
+            elif ch in (ord("e"), ord("E")):
+                if cur[0] == u"tree":
+                    self.key_pictures_disk(cur[1])
             elif ch in (ord("m"), ord("M")):
                 self.key_mirror()
             elif ch in (ord("s"), ord("S")):
@@ -4231,6 +4875,9 @@ PLAIN_HELP = u"""  s            status (URL, counts)
   w            toggle writable / read-only
   b            start / stop sharing
   r            rescan now
+  e [folder]   make a pictures disk from a folder's converted pictures
+               (e alone: the whole library; e! replaces one already there,
+               e+ keeps it and writes the next number)
   m            CoGS Catalog Local R/W status
   m download   keep the a2cogs disk catalog on this computer (about 2 GB)
   m sync       fetch new and changed titles (yours are left alone)
@@ -4300,6 +4947,14 @@ def run_plain(lib):
         elif cmd == u"r":
             lib.rescan(u"rescan")
             write(plain_status(lib))
+        elif cmd in (u"e", u"e!", u"e+"):
+            plan = lib.pictures_disk_plan(arg)
+            if plan.existing and plan.items and cmd == u"e":
+                write(u"  %s is already there. e! %s replaces it, e+ %s keeps it and writes %s.po" % (
+                    plan.existing[0], arg, arg, pd_next_label(lib.root, plan.label)))
+            else:
+                for line in lib.pictures_disk_make(plan, cmd == u"e!"):
+                    write(u"  " + line)
         elif cmd == u"g":
             write(u"\n".join(lib.log_lines[-20:]) or u"  (nothing yet)")
         elif cmd == u"m":

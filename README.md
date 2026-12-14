@@ -14,7 +14,7 @@ a2cogs.com. The card cannot tell them apart, and the contract test in
 
 ```
 +--------------------------------------------------------------------------------------------------+
-| ] CoGS IMAGE MANAGER  text edition v0.5                                     Tue Nov 10  16:46:59 |
+| ] CoGS IMAGE MANAGER  text edition v0.6                                     Tue Nov 10  16:46:59 |
 +- DISKS .po .hdv .2mg   AUDIO .mp3 .m4a .wav .aif .flac .ogg .pcm   PICTURES .jpg .png .gif .shr -+
 | Image Source URL: http://192.168.4.42:8271/  <- use for image source                             |
 | Library: /Users/rob/Apple II Disks                                                               |
@@ -90,8 +90,9 @@ Keys: arrows or j/k move, Right/Enter opens a folder, Left closes, Tab
 switches to the item list, `C` toggles the selected folder as a category,
 `P` toggles the subfolder prefix inside categories, `W` writable/read-only,
 `B` start/stop sharing (stop drops the Bonjour announce and answers the
-card 503 until started again), `R` rescan, `?` help, `Q` quit. The local
-catalog keys (`M`, `S`, `X`, `O`, `D`) are in the next section.
+card 503 until started again), `R` rescan, `E` make a pictures disk from
+the selected folder, `?` help, `Q` quit. The local catalog keys (`M`,
+`S`, `X`, `O`, `D`) are in a section of their own below.
 
 Values in the top section are drawn in a second color (white, yellow for
 a state that wants attention, cyan for Added). Only the eight basic
@@ -99,13 +100,61 @@ curses colors and bold are used and each pair is set up on its own, so a
 terminal with no color, or fewer pairs, still draws the screen.
 
 `--plain` gives a line-mode prompt instead (`s` status, `t` tree, `l
-Games/Arcade` list, `c <folder>`, `w`, `b`, `r`, `g` log, `m ...` for the
-local catalog, `q`). Windows
+Games/Arcade` list, `c <folder>`, `w`, `b`, `r`, `e <folder>` pictures
+disk, `g` log, `m ...` for the local catalog, `q`). Windows
 without curses falls back to it on its own. `--headless` runs with no UI
 and logs to stdout, for launchd, cron, systemd or a NAS.
 
 Settings (categories, prefix, writable) persist in `.cim-text.cfg` inside
 the library folder, so each library keeps its own.
+
+## Pictures disks (0.6)
+
+ACIM converts a JPG or PNG for the card's picture viewer and keeps the
+result in its cache, where nothing on the Apple II can reach it as a
+file. `E` writes the converted pictures of the selected folder, and of
+the folders under it, to a ProDOS disk image as standard super hi-res
+screen files (type `$C1`, aux `$0000`, 32,768 bytes), the kind every
+IIGS paint program and viewer opens. With the top row of the tree
+selected it takes every picture in the library.
+
+- The disk is written at the top of the library and named for the
+  folder, with the folder's name first so the card's list shows it:
+  `Vacation Pictures.po` for a folder named Vacation, `Pictures.po` for
+  a folder named Pictures, `All Pictures.po` for the whole library. When
+  two folders of pictures have the same name, each takes the folder
+  above it too, `Games Box Art Pictures.po` and `Scans Box Art
+  Pictures.po`. The volume is named the same way (`/VACATION`,
+  `/GAMES.BOX.ART`, `/PICTURES`). It lists
+  with the other disk images. On the Apple II it is under Browse Disks,
+  Your source. Mount it and the pictures are files on the desktop.
+  CiderPress opens the same `.po` on a Mac or PC.
+- To put only some pictures on a disk, put them in a folder of their own
+  first.
+- It is an ordinary image from then on. It follows writable / read-only
+  like every other disk in the share, and ACIM does not touch it again.
+  Pictures added to the folder later are not added to the disk. Press
+  `E` again for a new one. If a disk of that name is there, `Y` replaces
+  it and `K` keeps both. A kept copy gets the next number in its name
+  and in its volume name (`Vacation Pictures 2.po`, `/VACATION.2`), so
+  both can be mounted on the Apple II together.
+- Up to 24 pictures make an 800K disk, which also fits a real 3.5 inch
+  disk. More than that and the image is as large as it needs to be, up
+  to 32 MB, which is about 1,000 pictures. Past that it writes a set,
+  `Vacation Pictures Disk 1.po`, `Disk 2.po` and so on.
+- A name on the disk is the file's name in ProDOS form, 15 characters at
+  most: `Sunset at the beach.jpg` is `SUNSET.AT.THE.B`. Two that come
+  out the same get a number. A name that starts with a digit gets a `P`
+  in front, since a ProDOS name starts with a letter.
+- Left out, and counted in the log line, are pictures still converting
+  and `.shr` files that are not one plain 320 x 200 screen (a packed
+  picture, for example).
+- The disk is not a startup disk.
+
+In line mode it is `e <folder>` (`e` alone for the whole library). When
+a disk of that name is there, `e! <folder>` replaces it and `e+ <folder>`
+keeps both. The Mac app's Make Pictures Disk writes the same bytes from
+the same folder.
 
 ## CoGS Catalog Local R/W (0.3, firmware 1.42)
 
@@ -252,6 +301,15 @@ keep-alive, read-only refusal.
 the served hub and pages, Yours on a PUT and on a changed file, sync at
 start and daily, the folder lock, reset, dropped titles, Added (Local),
 remove.
+
+    tools/pictures_disk_test.sh                              # pictures disks
+    PY=/path/to/python2.7 tools/pictures_disk_test.sh
+
+52 checks of `e` on a scratch library: names, dates, a standard file and
+a converted one, a `.shr` that is left out, over 51 entries at the top,
+a set of two disks past 32 MB, keep both and replace. Each disk is read
+back by `tools/pictures_disk_check.py`, which shares no code with the
+builder and checks every directory, every file entry and the bitmap.
 
 To compare against the Swift app byte for byte, run both on a copy of the
 same folder and `curl -H "Host: X"` the same endpoints from each; they

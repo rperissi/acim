@@ -55,6 +55,9 @@ KEYS
   C   show/hide this folder as an Apple II category on the card
   P   prefix subfolder names inside categories
   W   writable / read-only (the card's lock icon)
+  E   make a pictures disk: this folder's converted pictures as
+      standard super hi-res files on a ProDOS disk image (.po) at
+      the top of the library. CiderPress opens it too.
   B   start / stop sharing
   R   rescan now        L  full-screen log       ?  help       Q  quit
 
