@@ -52,6 +52,8 @@ KEYS
 
   Up/Down, j/k       move          Tab      tree <-> item list
   Right/Enter        open folder   Left     close folder
+  +   open all folders             -        close all folders
+      ACIM remembers which folders you open in each library.
   C   show/hide this folder as an Apple II category on the card
   P   prefix subfolder names inside categories
   W   writable / read-only (the card's lock icon)

@@ -57,7 +57,7 @@ try:
 except ImportError:
     curses = None
 
-VERSION = "0.6"
+VERSION = "0.7"
 DEFAULT_PORT = 8271
 BLOCK = 512
 PER_PAGE = 16            # disks: what Image Manager serves; the card holds 18
@@ -3947,7 +3947,8 @@ HELP_LINES = [
     u"",
     u"  Up/Down, j/k   move in the folder tree",
     u"  Right/Enter    open a folder (show its subfolders)",
-    u"  Left           close a folder",
+    u"  Left           close a folder or move to its parent",
+    u"  + / -          open / close all folders (remembered per library)",
     u"  Tab            switch between the tree and the item list",
     u"  C              show/hide this folder as an Apple II category",
     u"  P              prefix subfolder names inside categories",
@@ -3995,7 +3996,14 @@ class Tui(object):
     def __init__(self, scr, lib):
         self.scr = scr
         self.lib = lib
-        self.expanded = set([u""])
+        # Keep the view local to this user, even on a read-only share.
+        # Unlike a conversion cache key, the library key ignores mtime.
+        root = os.path.normcase(os.path.realpath(lib.root))
+        key = hashlib.sha256(tob(root)).hexdigest()[:32]
+        self.tree_file = os.path.join(cache_root(), u"folders", key + u".json")
+        self.open_all = False
+        self.exceptions = set()
+        self.load_tree()
         self.sel = 0
         self.focus = u"tree"
         self.item_sel = 0
@@ -4080,6 +4088,52 @@ class Tui(object):
             self.put(y, 0, u"|", self.attr(1))
             self.put(y, w - 1, u"|", self.attr(1))
 
+    def load_tree(self):
+        try:
+            f = open(self.tree_file, "rb")
+            try:
+                state = json_loads(f.read())
+            finally:
+                f.close()
+            if not isinstance(state, dict):
+                return
+            paths = state.get(u"exceptions")
+            if isinstance(paths, list) and all(isinstance(p, text_type) for p in paths):
+                self.open_all = state.get(u"open_all") is True
+                self.exceptions = set(paths)
+        except (IOError, OSError, ValueError):
+            pass
+
+    def save_tree(self):
+        state = {u"open_all": self.open_all, u"exceptions": sorted(self.exceptions)}
+        try:
+            makedirs(os.path.dirname(self.tree_file))
+            f = open(self.tree_file, "wb")
+            try:
+                f.write(tob(json_dump_small(state)))
+            finally:
+                f.close()
+        except (IOError, OSError, UnicodeError):
+            self.lib.log(u"Could not save folder choices")
+
+    def is_open(self, path):
+        return not path or self.open_all != (path in self.exceptions)
+
+    def set_all(self, opened, cur):
+        self.open_all = opened
+        self.exceptions.clear()
+        self.save_tree()
+        # Inserting rows above the cursor must not select a different
+        # folder or local catalog action. Fall back to a visible parent.
+        key = cur[1]
+        if not opened and cur[0] == u"tree" and u"/" in key:
+            key = key.split(u"/", 1)[0]
+            self.item_sel = 0
+        for i, row in enumerate(self.left_rows()):
+            if row[0] == cur[0] and row[1] == key:
+                self.sel = i
+                break
+
     # -- tree rows: (path, depth, has_children)
     def tree_rows(self):
         lib = self.lib
@@ -4093,7 +4147,7 @@ class Tui(object):
         def add(path, depth):
             kids = children.get(path, [])
             rows.append((path, depth, bool(kids)))
-            if path in self.expanded:
+            if self.is_open(path):
                 for k in kids:
                     add(k, depth + 1)
         add(u"", 0)
@@ -4325,7 +4379,7 @@ class Tui(object):
             path, depth, kids = r[1], r[2], r[3]
             d, a, p = lib.counts_under(path)
             name = path and last_component(path) or u"/"
-            mark = kids and (path in self.expanded and u"[-]" or u"[+]") or u"   "
+            mark = kids and (self.is_open(path) and u"[-]" or u"[+]") or u"   "
             cat = (path and lib.hub.contains(path)) and u"][" or u"  "
             counts = u"I%-4d" % d
             if a:
@@ -4678,9 +4732,13 @@ class Tui(object):
                 self.item_sel = min(self.item_sel + 10, max(0, self.n_items - 1))
             elif ch == curses.KEY_PPAGE and self.focus == u"items":
                 self.item_sel = max(0, self.item_sel - 10)
+            elif ch in (ord("+"), ord("-")):
+                self.set_all(ch == ord("+"), cur)
             elif ch in (curses.KEY_RIGHT, 10, 13, curses.KEY_ENTER):
                 if cur[0] == u"tree":
-                    self.expanded.add(cur[1])
+                    if cur[3] and not self.is_open(cur[1]):
+                        self.exceptions.symmetric_difference_update([cur[1]])
+                        self.save_tree()
                 elif cur[1] == u"off":
                     self.key_mirror()
                 else:
@@ -4691,8 +4749,9 @@ class Tui(object):
                 elif cur[0] == u"tree":
                     rows = self.left_rows()
                     path = cur[1]
-                    if path in self.expanded and path:
-                        self.expanded.discard(path)
+                    if path and cur[3] and self.is_open(path):
+                        self.exceptions.symmetric_difference_update([path])
+                        self.save_tree()
                     else:
                         parent = u"/".join(path.split(u"/")[:-1])
                         for i in range(len(rows)):

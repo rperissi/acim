@@ -80,14 +80,18 @@ on black if the terminal does color.
   requests served.
 - Left: the folder tree. `][` marks a folder the card shows as a category
   under Browse > Your source. `I`/`A`/`P` are disk images, audio tracks and
-  pictures in that folder and below.
+  pictures in that folder and below. Only the top-level folders show at
+  first. ACIM remembers which folders you open for each library on this
+  computer, even if the library is read-only.
 - Right: what sits directly in the selected folder. `B` = self-boots,
   blocks, ProDOS volume name. `R` or `W` beside a row for two seconds
   after the card reads or writes it, like the LED on a drive.
 - Bottom: the request log. `L` for the full-screen version.
 
-Keys: arrows or j/k move, Right/Enter opens a folder, Left closes, Tab
-switches to the item list, `C` toggles the selected folder as a category,
+Keys: arrows or j/k move, Right/Enter opens a folder, Left closes it or
+moves to its parent. `+` opens all folders and `-` closes them all. New
+folders follow your last `+` or `-` choice. Tab switches to the item list.
+`C` toggles the selected folder as a category,
 `P` toggles the subfolder prefix inside categories, `W` writable/read-only,
 `B` start/stop sharing (stop drops the Bonjour announce and answers the
 card 503 until started again), `R` rescan, `E` make a pictures disk from
